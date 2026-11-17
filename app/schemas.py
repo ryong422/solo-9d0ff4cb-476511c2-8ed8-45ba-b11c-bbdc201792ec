@@ -74,6 +74,10 @@ class ReportResponse(BaseModel):
     status: Status
     current_status: Literal["up", "down"]
     last_seq: int
+    change_count: int = Field(
+        default=0,
+        description="Number of attribution change records appended by this request",
+    )
 
 
 class ReplaceResponse(BaseModel):
@@ -83,3 +87,37 @@ class ReplaceResponse(BaseModel):
     service_count: int
     edge_count: int
     preserved_state: list[str]
+    change_count: int = Field(
+        default=0,
+        description="Number of attribution change records appended by this revision",
+    )
+
+
+Classification = Literal["actionable", "suppressed", "recovered", "removed"]
+TriggerType = Literal["report", "graph_revision"]
+
+
+class AttributionChange(BaseModel):
+    id: int = Field(..., description="Monotonic history id, also the global ordering")
+    service: str
+    trigger_type: TriggerType
+    trigger_ref: int = Field(
+        ...,
+        description="Report seq (trigger_type=report) or graph revision (graph_revision)",
+    )
+    graph_revision: int = Field(
+        ..., description="Committed graph revision this classification belongs to"
+    )
+    before_classification: Optional[Classification] = Field(
+        default=None, description="Null only when this is the service's first record"
+    )
+    after_classification: Classification
+    before_root_causes: Optional[list[str]]
+    after_root_causes: list[str]
+    recorded_at: str
+
+
+class AttributionHistoryResponse(BaseModel):
+    service: str
+    count: int
+    changes: list[AttributionChange]

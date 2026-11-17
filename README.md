@@ -7,6 +7,8 @@
 - 带**每服务递增正整数序号**上报故障 / 恢复，支持幂等重试、冲突拒绝、迟到不回退；
 - 查询时动态计算**需处理故障**与**被抑制故障**及其上游根因；
 - 替换依赖图时按服务名保留状态，恢复后下游自动重新归类，无需重报；
+- 按服务记录**归因变更历史**：每次有效上报或成功换版后分类 / 根因发生变化即留痕，
+  供事故复盘追查服务为何从待处理变成被抑制、或恢复后再次报警；
 - 所有写操作走序列化事务，并发上报 / 换版 / 查询不会混合不同已提交状态。
 
 ## 运行
@@ -38,6 +40,7 @@ ALERT_DB_PATH=./data/alerts.db uvicorn app.main:app --host 0.0.0.0 --port 8000
 | `GET` | `/graph` | 读取当前已提交图（含内部修订号 `revision`） |
 | `POST` | `/reports` | 上报故障 / 恢复 |
 | `GET` | `/alerts` | 查询告警分类（需处理 / 被抑制 / 根因 / 路径） |
+| `GET` | `/attribution/changes` | 按服务查询归因变更记录（发生顺序） |
 | `POST` | `/admin/reset` | 清空全部数据（测试 / 运维辅助） |
 | `GET` | `/health` | 健康检查 |
 
@@ -120,12 +123,76 @@ GET /alerts
   序号历史原样保留；被移除服务的状态行不删除但不会出现在查询中，将来重新加入时恢复可见。
 - 新图中首次出现的服务归入 `unreported_services`。
 
+## 归因变更记录（复盘 API）
+
+```
+GET /attribution/changes?service=A[&limit=20]
+```
+
+返回该服务按发生顺序（全局自增 `id`）排列的归因变更，每条记录包含触发来源与变化前后的
+分类、根因集合，以及记录对应的已提交图修订号：
+
+```json
+{
+  "service": "A",
+  "count": 2,
+  "changes": [
+    {
+      "id": 3,
+      "service": "A",
+      "trigger_type": "report",
+      "trigger_ref": 1,
+      "graph_revision": 1,
+      "before_classification": null,
+      "after_classification": "suppressed",
+      "before_root_causes": null,
+      "after_root_causes": ["D"],
+      "recorded_at": "2026-11-17T04:39:45.342Z"
+    },
+    {
+      "id": 7,
+      "service": "A",
+      "trigger_type": "report",
+      "trigger_ref": 2,
+      "graph_revision": 1,
+      "before_classification": "suppressed",
+      "after_classification": "actionable",
+      "before_root_causes": ["D"],
+      "after_root_causes": ["A"],
+      "recorded_at": "2026-11-17T04:41:02.118Z"
+    }
+  ]
+}
+```
+
+字段与记录规则：
+
+- `trigger_type`：`report`（有效故障 / 恢复上报）或 `graph_revision`（成功换版）；
+  `trigger_ref` 分别为**上报序号**或**图修订号**。
+- 分类取值：`actionable`（需处理）、`suppressed`（被抑制）、`recovered`（恢复结束）、
+  `removed`（移出图结束）。
+- 仅当**分类或上游根因集合发生变化**才插入一条记录；路径数量变化但分类与根因不变
+  （例如新增一条同根因的全故障路径）不产生记录。
+- **结束记录**：服务恢复（`-> recovered`）或在换版中被移出图（`-> removed`）都会留痕；
+  服务重新加入图且仍处于故障时，会从 `removed` 重新变为 `actionable` / `suppressed`。
+- 同号幂等重试、被拒上报（404/409/422）、校验失败的换版**不产生任何变更记录**；
+  拓扑与状态均无变化的换版同样不产生记录。
+- 变更记录与状态 / 图写入在**同一个 `BEGIN IMMEDIATE` 事务**内提交：写入失败整体回滚，
+  不会留下部分历史；记录中的触发原因与分类必然对应同一个已提交状态，重启后仍可查询。
+- 查询参数：`service` 必填（缺失返回 `422`）；`limit` 可选且必须为正整数；
+  查询无记录的服务返回空列表。
+- `POST /reports` 与 `POST /graph` 的响应新增 `change_count`，告知本次提交写入了多少条
+  归因变更记录。
+
 ## 并发模型
 
 - SQLite 开启 WAL；每个写事务以 `BEGIN IMMEDIATE` 开始，写者全局串行化，遇
   `SQLITE_BUSY` 短时重试。
-- 读事务持有单一已提交快照，因此换版与查询并发时，每次 `/alerts` 看到的节点集、边与
-  修订号必然属于同一个已提交版本，不会出现混合状态。
+- 读事务持有单一已提交快照，因此换版与查询并发时，每次 `/alerts` 或
+  `/attribution/changes` 看到的节点集、边、修订号与归因记录必然属于同一个已提交版本，
+  不会出现混合状态。
+- 归因变更的快照对比、记录插入与状态 / 图变更共享同一写事务，故触发原因（上报序号或
+  图修订号）与记录的分类永远对应同一已提交状态，崩溃时二者同时回滚。
 - 每个请求使用独立的线程级连接，请求结束即关闭。
 
 ## 自测
@@ -139,8 +206,9 @@ BASE_URL=http://localhost:8000 python tests/selftest.py
 ```
 
 覆盖：图校验与原子替换、序号幂等 / 冲突 / 迟到语义、全故障路径抑制与健康 / 未上报截断、
-恢复即时重分类、换版状态保留，以及同序号并发重试、同序号异内容竞争、多序号乱序竞争、
-并发换版、换版与查询交错等关键并发场景（共 55 项断言）。
+恢复即时重分类、换版状态保留、归因变更记录（首次留痕、重试 / 拒报 / 失败换版不留痕、
+恢复与移出图结束记录、重入图、链式连续性与查询参数），以及同序号并发重试、同序号异内容
+竞争、多序号乱序竞争、并发换版、换版与查询交错等关键并发场景（共 89 项断言）。
 
 ## 目录结构
 
@@ -150,6 +218,7 @@ app/
   database.py        SQLite 连接、schema、事务管理
   graph_service.py   图校验、整版替换、告警分类
   report_service.py  上报序号语义
+  attribution.py     归因分类（与 /alerts 共用的纯函数）、变更对比与历史查询
   schemas.py         Pydantic 模型
   errors.py          领域错误
 tests/selftest.py    端到端自测（标准库）

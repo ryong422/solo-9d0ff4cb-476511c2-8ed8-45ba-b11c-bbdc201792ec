@@ -59,6 +59,35 @@ CREATE TABLE IF NOT EXISTS events (
     applied         INTEGER NOT NULL,
     recorded_at     TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
+
+-- Per-service attribution history.  Rows are inserted inside the same write
+-- transaction as the report or graph replacement that caused the change, so
+-- history can never diverge from the committed state it describes.
+CREATE TABLE IF NOT EXISTS attribution_changes (
+    id                      INTEGER PRIMARY KEY AUTOINCREMENT,
+    service                 TEXT NOT NULL,
+    trigger_type            TEXT NOT NULL
+                                CHECK (trigger_type IN ('report', 'graph_revision')),
+    -- report seq for trigger_type='report', graph revision for 'graph_revision'
+    trigger_ref             INTEGER NOT NULL,
+    -- Revision of the committed graph whose classification this row describes
+    graph_revision          INTEGER NOT NULL,
+    before_classification   TEXT
+                                CHECK (before_classification IS NULL OR
+                                    before_classification IN
+                                    ('actionable', 'suppressed', 'recovered', 'removed')),
+    after_classification    TEXT NOT NULL
+                                CHECK (after_classification IN
+                                    ('actionable', 'suppressed', 'recovered', 'removed')),
+    -- JSON arrays of root-cause service names; NULL only when there is no
+    -- "before" state (first time the service is tracked)
+    before_root_causes      TEXT,
+    after_root_causes       TEXT NOT NULL,
+    recorded_at             TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_attribution_changes_service
+    ON attribution_changes (service, id);
 """
 
 _local = threading.local()

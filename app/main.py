@@ -3,15 +3,17 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Query, Request
 from fastapi.responses import JSONResponse
 
 from .database import close_connection, get_connection, init_db, write_tx
 from .errors import GraphError, NoGraph, ReportConflict, UnknownService
+from .attribution import list_changes
 from .graph_service import classify_alerts, get_graph, replace_graph
 from .report_service import submit_report
 from .schemas import (
     AlertsResponse,
+    AttributionHistoryResponse,
     GraphPayload,
     GraphResponse,
     ReplaceResponse,
@@ -108,10 +110,33 @@ def read_alerts() -> AlertsResponse:
     return AlertsResponse(**classify_alerts())
 
 
+@app.get(
+    "/attribution/changes",
+    response_model=AttributionHistoryResponse,
+    responses={422: {"description": "missing service query parameter"}},
+)
+def read_attribution_changes(
+    service: str,
+    limit: int | None = Query(default=None, ge=1),
+) -> AttributionHistoryResponse:
+    """Return one service's attribution change history in occurrence order.
+
+    Every row records the report seq or graph revision that triggered the
+    change and the classification/root causes before and after it, so an
+    incident reviewer can trace why a service moved between actionable,
+    suppressed, recovered or removed states.
+    """
+    changes = list_changes(service, limit=limit)
+    return AttributionHistoryResponse(
+        service=service, count=len(changes), changes=changes
+    )
+
+
 @app.post("/admin/reset", status_code=200)
 def admin_reset() -> dict:
     """Clear all data (test/operations helper)."""
     with write_tx() as conn:
+        conn.execute("DELETE FROM attribution_changes")
         conn.execute("DELETE FROM events")
         conn.execute("DELETE FROM service_state")
         conn.execute("DELETE FROM edges")

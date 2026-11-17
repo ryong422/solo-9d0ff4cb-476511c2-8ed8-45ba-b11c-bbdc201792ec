@@ -1,8 +1,10 @@
 """Fault/recovery report processing with per-service monotonic sequence numbers."""
 from __future__ import annotations
 
+from .attribution import record_changes, snapshot_attribution
 from .database import write_tx
 from .errors import ReportConflict, UnknownService
+from .graph_service import load_graph
 from .schemas import ReportPayload
 
 # Report status -> stored state.
@@ -19,7 +21,9 @@ def submit_report(payload: ReportPayload) -> dict:
     * ``seq == last_seq``, differ  -> 409 conflict, no state change.
     * ``seq <  last_seq``          -> stale/late report, 409, never rolls back.
 
-    The service must exist in the currently committed graph.
+    The service must exist in the currently committed graph.  Only an applied
+    report reaches the attribution diff; retries and rejected reports leave
+    both the state and the attribution history untouched.
     """
     wanted = _STATUS_MAP[payload.status]
 
@@ -31,6 +35,9 @@ def submit_report(payload: ReportPayload) -> dict:
             raise UnknownService(
                 f"service {payload.service!r} is not part of the current graph"
             )
+
+        revision, _, upstream = load_graph(conn)
+        before = snapshot_attribution(conn, upstream)
 
         row = conn.execute(
             "SELECT status, last_seq FROM service_state WHERE service = ?",
@@ -70,6 +77,21 @@ def submit_report(payload: ReportPayload) -> dict:
             (payload.service, payload.seq, wanted, int(applied)),
         )
 
+        change_count = 0
+        if applied:
+            # Diff against the pre-update snapshot in this same transaction:
+            # the recorded trigger (this seq) and its classification therefore
+            # always describe one committed state.
+            after = snapshot_attribution(conn, upstream)
+            change_count = record_changes(
+                conn,
+                before,
+                after,
+                trigger_type="report",
+                trigger_ref=payload.seq,
+                graph_revision=revision,
+            )
+
     return {
         "applied": applied,
         "duplicate": duplicate,
@@ -78,4 +100,5 @@ def submit_report(payload: ReportPayload) -> dict:
         "status": payload.status,
         "current_status": current_status,
         "last_seq": payload.seq,
+        "change_count": change_count,
     }

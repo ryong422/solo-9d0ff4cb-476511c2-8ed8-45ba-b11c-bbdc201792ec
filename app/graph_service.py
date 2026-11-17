@@ -4,6 +4,13 @@ from __future__ import annotations
 import sqlite3
 from collections import deque
 
+from .attribution import (
+    ACTIONABLE,
+    SUPPRESSED,
+    classify_services,
+    record_changes,
+    snapshot_attribution,
+)
 from .database import read_tx, write_tx
 from .errors import GraphError, NoGraph
 from .schemas import GraphPayload, GraphResponse, ServiceIn
@@ -102,8 +109,18 @@ def replace_graph(payload: GraphPayload) -> dict:
     nodes, upstream = validate_graph(payload)
 
     with write_tx() as conn:
-        row = conn.execute("SELECT revision FROM graph_meta WHERE id = 1").fetchone()
-        new_revision = (row["revision"] + 1) if row else 1
+        # Snapshot the old committed state first, so the attribution diff can
+        # detect reclassification (and removal) caused by this revision.
+        meta_row = conn.execute(
+            "SELECT revision FROM graph_meta WHERE id = 1"
+        ).fetchone()
+        if meta_row is not None:
+            _, _, old_upstream = load_graph(conn)
+            before = snapshot_attribution(conn, old_upstream)
+        else:
+            before = snapshot_attribution(conn, {})
+
+        new_revision = (meta_row["revision"] + 1) if meta_row else 1
 
         conn.execute("DELETE FROM edges")
         conn.execute("DELETE FROM nodes")
@@ -135,6 +152,18 @@ def replace_graph(payload: GraphPayload) -> dict:
                 nodes,
             )
         ]
+
+        # History rows land in the same transaction as the graph swap: either
+        # both the new revision and its history commit, or neither does.
+        after = snapshot_attribution(conn, upstream)
+        change_count = record_changes(
+            conn,
+            before,
+            after,
+            trigger_type="graph_revision",
+            trigger_ref=new_revision,
+            graph_revision=new_revision,
+        )
     return {
         "accepted": True,
         "revision": new_revision,
@@ -142,6 +171,7 @@ def replace_graph(payload: GraphPayload) -> dict:
         "service_count": len(nodes),
         "edge_count": len(edge_rows),
         "preserved_state": preserved,
+        "change_count": change_count,
     }
 
 
@@ -150,7 +180,7 @@ def replace_graph(payload: GraphPayload) -> dict:
 # ---------------------------------------------------------------------------
 
 
-def _load_graph(conn: sqlite3.Connection) -> tuple[int, str | None, dict[str, list[str]]]:
+def load_graph(conn: sqlite3.Connection) -> tuple[int, str | None, dict[str, list[str]]]:
     meta = conn.execute("SELECT revision, version FROM graph_meta WHERE id = 1").fetchone()
     if meta is None:
         raise NoGraph("no dependency graph has been committed yet")
@@ -167,7 +197,7 @@ def _load_graph(conn: sqlite3.Connection) -> tuple[int, str | None, dict[str, li
 
 def get_graph() -> GraphResponse:
     with read_tx() as conn:
-        revision, version, upstream = _load_graph(conn)
+        revision, version, upstream = load_graph(conn)
         meta = conn.execute(
             "SELECT committed_at FROM graph_meta WHERE id = 1"
         ).fetchone()
@@ -197,8 +227,8 @@ def classify_alerts() -> dict:
     paths, so a fault behind such a node stays actionable.
     """
     with read_tx() as conn:
-        revision, version, upstream = _load_graph(conn)
-        down: set[str] = {
+        revision, version, upstream = load_graph(conn)
+        down = {
             r["service"]
             for r in conn.execute("SELECT service FROM service_state WHERE status = 'down'")
         }
@@ -206,27 +236,14 @@ def classify_alerts() -> dict:
             r["service"]: r["last_seq"]
             for r in conn.execute("SELECT service, last_seq FROM service_state")
         }
+        tracked = set(seq_rows)
 
-    down_here = {s for s in down if s in upstream}
-    roots = sorted(s for s in down_here if not any(u in down_here for u in upstream[s]))
-
-    # Memoized DFS over the DAG: roots reachable from a node through down nodes only.
-    memo: dict[str, list[str]] = {}
-
-    def reachable_roots(node: str) -> list[str]:
-        if node in memo:
-            return memo[node]
-        if node in roots:
-            memo[node] = [node]
-            return memo[node]
-        found: set[str] = set()
-        for up in upstream.get(node, []):
-            if up in down_here:
-                found.update(reachable_roots(up))
-        memo[node] = sorted(found)
-        return memo[node]
+    # Reuse the exact classification the attribution history is built from.
+    attribution = classify_services(upstream, down, tracked)
 
     # All-all-down paths from a node up to a given root (for transparency).
+    down_here = {s for s in down if s in upstream}
+
     def all_down_paths(node: str, root: str) -> list[list[str]]:
         if node == root:
             return [[node]]
@@ -240,26 +257,21 @@ def classify_alerts() -> dict:
     actionable: list[dict] = []
     suppressed: list[dict] = []
     for svc in sorted(down_here):
-        # A root cause (faulty node with no faulty upstream) is always
-        # actionable; only non-root nodes can be suppressed.
-        if svc in roots:
+        classification, root_causes = attribution[svc]
+        if classification == ACTIONABLE:
             actionable.append({"service": svc, "last_seq": seq_rows[svc]})
-            continue
-        svc_roots = reachable_roots(svc)
-        if svc_roots:
+        elif classification == SUPPRESSED:
             paths: list[list[str]] = []
-            for root in svc_roots:
+            for root in root_causes:
                 paths.extend(all_down_paths(svc, root))
             suppressed.append(
                 {
                     "service": svc,
                     "last_seq": seq_rows[svc],
-                    "root_causes": svc_roots,
+                    "root_causes": root_causes,
                     "paths": sorted(paths),
                 }
             )
-        else:
-            actionable.append({"service": svc, "last_seq": seq_rows[svc]})
 
     all_nodes = set(upstream)
     unreported = sorted(all_nodes - set(seq_rows))
